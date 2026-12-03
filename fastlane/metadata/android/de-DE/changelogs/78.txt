@@ -1,5 +1,5 @@
-- Redstone-Gegenstände, Rezepte und Weltgenerierung hinzugefügt
-- Uhr und Kompass sind jetzt animiert
-- Speicherstände werden jetzt außerhalb des Render-Threads gesichert für flüssigeres Spielen
+- Redstone-Items hinzugefügt, inklusive Rezepten und Weltgenerierung
+- Animierte Uhr und Kompass hinzugefügt
+- Autosave verbessert, damit das Spiel dabei weniger ruckelt
 - Lautstärke der Hintergrundmusik angepasst
-- Standard-APK-Namen für Android wiederhergestellt und erstes Store-Bild/Caption-Schriftarten aktualisiert
+- Erstes Screenshot und Schriftstil der Beschriftung aktualisiert
