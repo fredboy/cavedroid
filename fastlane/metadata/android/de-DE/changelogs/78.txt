@@ -1,0 +1,5 @@
+- Redstone-Items hinzugefügt, inklusive Rezepten und Weltgenerierung
+- Animierte Uhr und Kompass hinzugefügt
+- Autosave verbessert, damit das Spiel dabei weniger ruckelt
+- Lautstärke der Hintergrundmusik angepasst
+- Erstes Screenshot und Schriftstil der Beschriftung aktualisiert

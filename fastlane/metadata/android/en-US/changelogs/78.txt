@@ -1,0 +1,5 @@
+- Added redstone items, including recipes and world generation
+- Added animated clock and compass
+- Improved autosave so it no longer stutters the game as much
+- Fixed background music volume
+- Updated the first screenshot and caption styling on the store page

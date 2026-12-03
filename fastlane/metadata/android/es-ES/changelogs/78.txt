@@ -1,0 +1,5 @@
+- Se añadieron objetos de redstone, con recetas y generación en el mundo
+- Se añadieron el reloj y la brújula animados
+- Mejoras en el guardado automático para que el juego vaya más fluido
+- Se ajustó el volumen de la música de fondo
+- Se actualizó la primera captura y el estilo de los textos de la ficha
