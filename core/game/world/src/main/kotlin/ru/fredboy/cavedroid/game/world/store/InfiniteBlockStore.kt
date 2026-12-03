@@ -10,12 +10,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.fredboy.cavedroid.common.coroutines.AppDispatchers
-import ru.fredboy.cavedroid.common.performance.NoOpPerformanceMonitor
-import ru.fredboy.cavedroid.common.performance.PerformanceGauge
-import ru.fredboy.cavedroid.common.performance.PerformanceMetric
-import ru.fredboy.cavedroid.common.performance.PerformanceMonitor
-import ru.fredboy.cavedroid.common.performance.PerformanceResult
-import ru.fredboy.cavedroid.common.performance.measure
 import ru.fredboy.cavedroid.common.utils.floorToInt
 import ru.fredboy.cavedroid.domain.configuration.repository.GameContextRepository
 import ru.fredboy.cavedroid.domain.items.model.block.Block
@@ -42,12 +36,11 @@ class InfiniteBlockStore(
     override val generatorConfig: WorldGeneratorConfig,
     private val gameContextRepository: GameContextRepository,
     private val appDispatchers: AppDispatchers,
-    private val performanceMonitor: PerformanceMonitor = NoOpPerformanceMonitor,
     private val chunkLoader: (chunkX: Int) -> Chunk? = { null },
     private val chunkPersister: (Chunk) -> Unit = { },
+    private val chunkSavePreparer: ((Chunk) -> (() -> Unit))? = null,
 ) : WorldBlockStore {
 
-    private val performanceSession = performanceMonitor.currentSession()
     private val coroutineScope = CoroutineScope(SupervisorJob() + appDispatchers.main)
 
     private val generator = ChunkGenerator(generatorConfig, itemsRepository)
@@ -80,7 +73,6 @@ class InfiniteBlockStore(
         // Pre-load the spawn region so the first render and spawn search have terrain to work with.
         for (cx in -LOAD_RADIUS..LOAD_RADIUS) {
             chunks[cx] = loadOrGenerate(cx)
-            performanceSession?.chunkPublished()
         }
         lastCenterChunk = 0
     }
@@ -131,7 +123,6 @@ class InfiniteBlockStore(
         val visible = gameContextRepository.getCameraContext().visibleWorld
         val centerX = (visible.x + visible.width / 2f).floorToInt()
         val centerChunk = chunkIndex(centerX)
-        performanceMonitor.gauge(PerformanceGauge.TERRAIN_CHUNKS, chunks.size.toLong())
         if (centerChunk == lastCenterChunk && !retentionChanged) return
         retentionChanged = false
         lastCenterChunk = centerChunk
@@ -169,19 +160,39 @@ class InfiniteBlockStore(
         chunks.keys.toList().forEach(action)
     }
 
-    override fun flushDirtyChunks() {
+    override fun prepareDirtyChunks(): PreparedChunkFlush {
         for (chunk in chunks.values) {
             if (chunk.dirty) {
-                val save = snapshotSave(chunk)
-                persist(save)
+                snapshotSave(chunk)
                 chunk.dirty = false
-                pendingSaves.remove(chunk.chunkX)
             }
         }
-        // Evicted terrain may still be queued for I/O when a full save or disposal occurs.
-        for (save in pendingSaves.values.toList()) {
-            persist(save)
-            pendingSaves.remove(save.chunk.chunkX)
+        val saves = pendingSaves.values.toList()
+        return object : PreparedChunkFlush {
+            private var finished = false
+
+            override fun write() {
+                saves.forEach(::persist)
+            }
+
+            override fun finish() {
+                if (finished) return
+                finished = true
+                for (save in saves) {
+                    if (pendingSaves[save.chunk.chunkX] === save && synchronized(storageLock) { save.version <= save.sequence.persistedVersion }) {
+                        pendingSaves.remove(save.chunk.chunkX)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun flushDirtyChunks() {
+        val prepared = prepareDirtyChunks()
+        try {
+            prepared.write()
+        } finally {
+            prepared.finish()
         }
     }
 
@@ -194,8 +205,6 @@ class InfiniteBlockStore(
     }
 
     private fun requestChunk(chunkX: Int) {
-        val span = performanceSession?.begin(PerformanceMetric.CHUNK_REQUEST)
-        var result = PerformanceResult.CANCELLED
         val request = LoadRequest()
         loads[chunkX] = request
         request.job = coroutineScope.launch(start = CoroutineStart.LAZY) {
@@ -209,37 +218,29 @@ class InfiniteBlockStore(
                 if (loads[chunkX] === request) {
                     loads.remove(chunkX)
                     publish(chunk)
-                    result = PerformanceResult.SUCCESS
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                result = PerformanceResult.ERROR
                 logger.e(error) { "Failed to load chunk $chunkX" }
                 lastCenterChunk = Int.MIN_VALUE
             } finally {
                 if (loads[chunkX] === request) loads.remove(chunkX)
             }
         }.also { job ->
-            job.invokeOnCompletion { cause ->
-                span?.finish(if (cause != null && cause !is CancellationException) PerformanceResult.ERROR else result)
-            }
             job.start()
         }
     }
 
     private fun loadOrGenerate(chunkX: Int): Chunk {
-        val loaded = performanceSession.measure(PerformanceMetric.CHUNK_READ) {
-            synchronized(storageLock) { chunkLoader(chunkX) }
-        }
-        return loaded ?: performanceSession.measure(PerformanceMetric.CHUNK_GENERATE) { generator.generateChunk(chunkX) }.let { generated ->
+        val loaded = synchronized(storageLock) { chunkLoader(chunkX) }
+        return loaded ?: generator.generateChunk(chunkX).let { generated ->
             Chunk(chunkX, generated.foreMap, generated.backMap, generated.biomes)
         }
     }
 
     private fun publish(chunk: Chunk) {
         chunks[chunk.chunkX] = chunk
-        performanceSession?.chunkPublished()
         listeners.toList().forEach { it.onChunkLoaded(chunk.chunkX) }
     }
 
@@ -247,7 +248,6 @@ class InfiniteBlockStore(
         val chunk = chunks.remove(chunkX) ?: return
         if (chunk.dirty) {
             val save = snapshotSave(chunk)
-            val span = performanceSession?.begin(PerformanceMetric.CHUNK_PERSIST_TASK)
             coroutineScope.launch(appDispatchers.io) {
                 try {
                     persist(save)
@@ -258,12 +258,8 @@ class InfiniteBlockStore(
                     throw error
                 } catch (error: Exception) {
                     // Retain the snapshot for a later reload, explicit save or disposal retry.
-                    span?.fail(error)
                     logger.e(error) { "Failed to persist chunk $chunkX" }
                 }
-            }.invokeOnCompletion { cause ->
-                if (cause != null) span?.fail(cause)
-                span?.finish()
             }
         }
         listeners.toList().forEach { it.onChunkUnloaded(chunkX) }
@@ -271,20 +267,19 @@ class InfiniteBlockStore(
 
     private fun snapshotSave(chunk: Chunk): PendingSave {
         val sequence = pendingSaves[chunk.chunkX]?.sequence ?: SaveSequence()
-        return PendingSave(copyChunk(chunk), sequence, ++sequence.nextVersion).also {
+        val snapshot = copyChunk(chunk)
+        val write = chunkSavePreparer?.invoke(snapshot) ?: { chunkPersister(snapshot) }
+        return PendingSave(snapshot, sequence, ++sequence.nextVersion, write).also {
             pendingSaves[chunk.chunkX] = it
         }
     }
 
     private fun persist(save: PendingSave) {
-        return performanceSession.measure(PerformanceMetric.CHUNK_WRITE) {
-            synchronized(storageLock) {
-                // A delayed eviction write must never overwrite a newer full-save/disposal snapshot.
-                if (save.version <= save.sequence.persistedVersion) return
-                chunkPersister(save.chunk)
-                performanceSession?.chunkWritten()
-                save.sequence.persistedVersion = save.version
-            }
+        synchronized(storageLock) {
+            // A delayed eviction write must never overwrite a newer full-save/disposal snapshot.
+            if (save.version <= save.sequence.persistedVersion) return
+            save.write()
+            save.sequence.persistedVersion = save.version
         }
     }
 
@@ -309,7 +304,7 @@ class InfiniteBlockStore(
         var persistedVersion = 0L // Protected by storageLock.
     }
 
-    private class PendingSave(val chunk: Chunk, val sequence: SaveSequence, val version: Long)
+    private class PendingSave(val chunk: Chunk, val sequence: SaveSequence, val version: Long, val write: () -> Unit)
 
     companion object {
         private const val TAG = "InfiniteBlockStore"

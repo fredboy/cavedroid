@@ -1,11 +1,9 @@
 package ru.fredboy.cavedroid.gameplay.physics.task
 
 import ru.fredboy.cavedroid.common.di.GameScope
-import ru.fredboy.cavedroid.common.performance.NoOpPerformanceMonitor
-import ru.fredboy.cavedroid.common.performance.PerformanceMetric
-import ru.fredboy.cavedroid.common.performance.PerformanceMonitor
 import ru.fredboy.cavedroid.domain.configuration.repository.ApplicationContextRepository
 import ru.fredboy.cavedroid.domain.configuration.repository.GameContextRepository
+import ru.fredboy.cavedroid.domain.save.PreparedSave
 import ru.fredboy.cavedroid.domain.save.model.GrowBlockEntry
 import ru.fredboy.cavedroid.domain.save.repository.SaveDataRepository
 import ru.fredboy.cavedroid.domain.world.listener.OnBlockDestroyedListener
@@ -25,8 +23,7 @@ class GameWorldGrowBlocksControllerTask(
     private val applicationContextRepository: ApplicationContextRepository,
     private val gameContextRepository: GameContextRepository,
     initialEntries: List<GrowBlockEntry> = emptyList(),
-    performanceMonitor: PerformanceMonitor = NoOpPerformanceMonitor,
-) : BaseGameWorldControllerTask(performanceMonitor, PerformanceMetric.TASK_GROW),
+) : BaseGameWorldControllerTask(),
     ChunkListener {
 
     private val queueLock = Any()
@@ -99,6 +96,26 @@ class GameWorldGrowBlocksControllerTask(
             return
         }
         gameWorld.forEachLoadedChunk { chunkX -> saveChunkGrowBlocks(chunkX, snapshotChunk(chunkX)) }
+    }
+
+    fun prepareChunks(): List<PreparedSave> {
+        val saves = mutableListOf<PreparedSave>()
+        try {
+            if (gameWorld.isInfinite) {
+                gameWorld.forEachLoadedChunk { chunkX ->
+                    saves += saveDataRepository.prepareSaveChunkGrowBlocks(
+                        gameDataFolder = applicationContextRepository.getGameDirectory(),
+                        saveGameDirectory = gameContextRepository.getSaveGameDirectory(),
+                        chunkX = chunkX,
+                        entries = snapshotChunk(chunkX),
+                    )
+                }
+            }
+            return saves
+        } catch (error: Throwable) {
+            saves.forEach { it.finish() }
+            throw error
+        }
     }
 
     private fun restore(entries: List<GrowBlockEntry>) {
